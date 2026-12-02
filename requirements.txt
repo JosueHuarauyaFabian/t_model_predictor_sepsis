@@ -2,6 +2,9 @@
 # Probado con Python 3.11. Versiones fijadas para garantizar que los
 # modelos .joblib se deserialicen correctamente.
 streamlit==1.57.0
+# Streamlit 1.57 no limita la versión de starlette y las versiones nuevas
+# (probado con 1.10.0) rompen el servido de imágenes de st.image (error 500).
+starlette==1.0.1
 numpy==2.4.3
 pandas==2.3.3
 joblib==1.5.3
