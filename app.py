@@ -1,9 +1,18 @@
 """
-app_sepsis.py — Predictor de Mortalidad UCI · Sepsis/SAD · UPCH
-UX/UI v6: modelo real Ensemble_top3, pipeline 6 pasos, 5 grupos clínicos
-Ejecutar: streamlit run app_sepsis.py
+app.py (app_sepsis.py en el paquete Windows) — Predictor de Mortalidad UCI · Sepsis, con o sin SAD · UPCH
+UX/UI v7: modelo real Ensemble_top3, pipeline 6 pasos, 5 grupos clínicos
+v7 (levantamiento de observaciones del jurado): presentación probabilística del
+resultado, transparencia de la imputación, momento de predicción explícito y
+separación del modelo final respecto de la demostración con notas clínicas.
+Solo cambia la presentación: modelo, imputador, escalador, derivadas,
+calibración y umbral se mantienen intactos.
+v8 (observaciones pre-sustentación, Mg. Pérez): advertencia graduada por % de
+imputación junto al resultado (cortes fijados con scripts/robustez_faltantes.py),
+demostración por palabras clave con formato visual distinto y pipeline de
+inferencia compartido en src/inference.py.
+Ejecutar: streamlit run app.py
 
-Pipeline 4.3.1: MICE → StandardScaler → FE 8 derivadas → XGB+LGB+ET calibrados → Ensemble → umbral 0.135
+Pipeline 4.3.1: MICE → StandardScaler → FE 8 derivadas → XGB+LGB+ET calibrados → Ensemble → umbral 0.1475
 """
 import warnings, json, math, sys
 warnings.filterwarnings("ignore")
@@ -23,6 +32,7 @@ from src.sepsis_model import (
     CascadeCal, EnsembleTop3, add_clinical_features,
     FEATS_STRUCT, FE_COLS, ALL_COLS, FE_DESCRIPTIONS, GROUPS_5,
 )
+from src.inference import predict_from_raw
 
 # ═══════════════════════════════════════════════════════════════
 # DESIGN TOKENS
@@ -58,13 +68,18 @@ RISK_HIGH_TEXT = "#8B5050"
 
 LOGO_FACULTAD  = "https://ciencias.cayetano.edu.pe/wp-content/uploads/sites/28/2023/05/ciencias-e-ingenieria-oficial.png"
 
+APP_VERSION    = "v8"
+
 MODEL_META = {
     "version":     "v21", "fecha_es": "19 May 2026", "fecha_en": "May 19, 2026",
-    "cohorte":     "MIMIC-IV v3.1", "n_train": 12_564, "n_test": 1_885,
-    "prevalencia": 0.143,
+    "cohorte":     "MIMIC-IV v3.1", "n_cohort": 12_564, "n_train": 8_794, "n_test": 1_885,
+    "prevalencia": 0.1427, "n_dead": 1_793,
     "auc":         0.900, "auc_ic_lo": 0.883, "auc_ic_hi": 0.918,
-    "sens":        0.859, "esp": 0.780, "brier": 0.076, "hl_p": 0.619,
-    "umbral":      0.135,
+    "sens":        0.836, "esp": 0.797, "brier": 0.076, "hl_p": 0.619,
+    "kappa":       0.440,
+    # Umbral de Youden derivado del conjunto de CALIBRACION (no del test),
+    # para que sens/esp reportadas en test sean out-of-sample.
+    "umbral":      0.1475,
 }
 
 # ═══════════════════════════════════════════════════════════════
@@ -73,7 +88,7 @@ MODEL_META = {
 TR = {
     "es": {
         # Page title
-        "page_title":  "Predictor de Mortalidad a 28 días · Sepsis / SAD",
+        "page_title":  "Predictor de Mortalidad a 28 días · Sepsis, con o sin SAD",
         "page_sub_1":  "Facultad de Ciencias e Ingeniería",
         "page_sub_2":  "Modelo Ensemble_top3",
         "page_sub_n":  "pacientes",
@@ -83,7 +98,15 @@ TR = {
         "tab2": "📈  2. Rendimiento del modelo",
         "tab3": "🏆  3. Comparativa entre modelos",
         "tab4": "🧬  4. Cohorte del estudio",
-        "tab5": "🧠  5. Cómo funciona el Modelo A + Notas",
+        "tab5": "🧠  5. Demostración por palabras clave (no validada)",
+
+        # Banners / subtítulos v7
+        "retro_banner":     "Uso retrospectivo y académico: el modelo se evaluó con datos históricos (MIMIC-IV) y utiliza la estancia total en UCI. No está validado para predicción temprana ni triage al ingreso.",
+        "thesis_results_sub":"Resultados reportados en la tesis (conjunto de prueba, n=1,885)",
+        "thesis_cohort_sub": "Resultados reportados en la tesis (cohorte completa, n=12,564; conjunto de prueba, n=1,885)",
+        "flow_title":       "Flujo",
+        "flow_text":        "Entrada (5 obligatorias + 27 opcionales) → Procesamiento (imputación, escalado, 8 derivadas, 3 clasificadores calibrados, promedio) → Salida (probabilidad, categoría, detalle por clasificador)",
+        "app_version_lbl":  "Versión de la app",
 
         # Sidebar
         "sb_auc":         "AUC validada",
@@ -103,8 +126,10 @@ TR = {
 
         # Form
         "patient_data":     "Datos del paciente",
-        "patient_data_help":"Las **5 variables centrales** son obligatorias. La nota clínica es opcional y activa el **Modelo A + Notas**.",
-        "input_icu":        "Estancia en UCI (días) · X1",
+        "patient_data_help":"Las **5 variables centrales** son obligatorias; las demás son opcionales y se imputan si no se ingresan.",
+        "input_icu":        "Estancia total en UCI (días) – dato conocido al egreso",
+        "icu_help":         "El modelo usa la estancia total; por ello la predicción corresponde al egreso de UCI y no al ingreso.",
+        "icu_warn":         "La estancia en UCI es la duración total del episodio y solo se conoce al alta. Por eso la predicción es una evaluación retrospectiva, no una alerta al ingreso. Sin esta variable el AUC baja de 0.900 a 0.883 (análisis de sensibilidad, sección 4.6.3).",
         "input_hb":         "Hemoglobina (g/dL) · X2",
         "input_alb":        "Albúmina (g/dL) · X3",
         "input_aptt":       "aPTT (segundos) · X4",
@@ -114,7 +139,7 @@ TR = {
         "input_sofa":       "SOFA score",
         "input_lact":       "Lactato (mmol/L)",
         "input_creat":      "Creatinina (mg/dL)",
-        "note_section":     "📝 Nota clínica (Modelo A)",
+        "note_section":     "Nota clínica (demostración)",
         "note_label_active":"Escribe en español · se traduce automáticamente al inglés",
         "note_placeholder": "Ejemplo: Paciente varón de 72 años con shock séptico de origen pulmonar, hipotensión refractaria a noradrenalina, oliguria progresiva y lactato 6.2. Intubación orotraqueal.",
         "note_translating": "Traduciendo...",
@@ -124,27 +149,57 @@ TR = {
 
         # Result
         "result_section":   "Resultado de la predicción",
-        "model_a_name":     "Modelo A · Sin notas",
-        "model_b_name":     "Modelo A + Notas",
-        "model_b_empty":    "Sin nota clínica · escribe una nota en el formulario para activar el enriquecimiento textual",
-        "verdict_vive":     "SOBREVIVE",
-        "verdict_muere":    "FALLECE",
+        "model_final_name": "Modelo final · Ensemble_top3",
+        "model_b_name":     "Demostración por palabras clave (no validada)",
+        "below_threshold":  "Riesgo por debajo del umbral ({thr:.4f})",
+        "above_threshold":  "Riesgo por encima del umbral ({thr:.4f})",
         "risk_prefix":      "Riesgo",
         "risk_low":         "BAJO",
         "risk_mod":         "MODERADO",
         "risk_high":        "ALTO",
         "risk_crit":        "CRÍTICO",
-        "death_risk_label":   "Riesgo de muerte a 28 días",
-        "survival_prob_label":"Probabilidad de supervivencia",
-        "card_a_foot":      "5 variables Zhang + extras · Sin información textual · Umbral",
+        "death_prob_label": "Probabilidad estimada de muerte a 28 días",
+        "natural_freq":     "Entre 100 pacientes con un perfil similar, se esperaría que aproximadamente {n} fallezcan a 28 días.",
+        "model_range":      "Rango entre modelos: {lo:.1f}% – {hi:.1f}%",
+        "model_range_sub":  "XGBoost, LightGBM y ExtraTrees",
+        "result_disclaimer":"Estimación probabilística con fines académicos. No es un pronóstico individual ni reemplaza el juicio clínico.",
+        "card_final_foot":  "5 variables Zhang + opcionales · sin información textual · umbral de Youden",
         "card_b_signals":   "señales detectadas",
-        "card_b_no_signals":"Sin nota clínica activa",
         "card_b_foot_sep":  "· Umbral",
-        "delta_label":      "Aporte de la nota clínica · Δ (B − A)",
+        "delta_label":      "Ajuste demostrativo de la nota · Δ (demostración − modelo final)",
         "delta_higher":     "La nota sugiere mayor severidad clínica",
         "delta_lower":      "La nota sugiere mejoría clínica",
         "delta_neutral":    "La nota no modifica significativamente la predicción",
-        "alerts_section":   "⚠ Alertas clínicas detectadas",
+        "alerts_section":   "Alertas clínicas detectadas",
+        "per_member_section":"Detalle por clasificador · probabilidad de cada modelo base",
+        "per_member_foot":  "Ensemble final = promedio igual de los 3 clasificadores calibrados en cascada (Platt + isotónica).",
+        "download_btn":     "Descargar resultado (JSON)",
+
+        # Imputación / confiabilidad
+        "count_entered":    "Ingresadas",
+        "count_imputed":    "Imputadas",
+        "imp_base":         "Se ingresaron {x} de {n} variables; el sistema estimó el resto ({y}, {p:.0f}%).",
+        "imp_low":          "Nivel de imputación bajo: la mayor parte de la información fue ingresada.",
+        "imp_mid":          "Con este nivel de imputación la calibración del modelo se pierde y la discriminación baja respecto de lo reportado; la predicción es menos confiable.",
+        "imp_high_auc":     "Con este nivel de imputación el desempeño del modelo es menor que el reportado (AUC {z:.3f} en la prueba con solo 5 variables) y tiende a subestimar el riesgo. Use el resultado solo como referencia académica.",
+        "imp_high_noauc":   "Con este nivel de imputación la predicción depende sobre todo del imputador y puede ser menos precisa que lo reportado en la tesis. Use el resultado solo como referencia académica.",
+        "imp_summary":      "Ingresadas {x}/{n} · imputadas {y} ({p:.0f}%)",
+        "imputed_expander": "Variables imputadas",
+        "imputed_caption":  "Valores estimados por el imputador (IterativeImputer + BayesianRidge, ajustado en entrenamiento). El imputador opera antes del escalado, por lo que los valores se muestran en unidades clínicas.",
+        "imputed_none":     "No hay variables imputadas: se ingresaron las 32.",
+        "imputed_col_var":  "Variable",
+        "imputed_col_val":  "Valor estimado",
+        "imputed_col_unit": "Unidad",
+
+        # Demostración (pestaña 5)
+        "demo_warning":     "Funcionalidad demostrativa basada en palabras clave. No forma parte del modelo predictivo final ni del brazo BioBERT evaluado en la tesis.",
+        "demo_try_title":   "Probar la demostración",
+        "demo_caption":     "Esta función busca {k} palabras clave en la nota traducida y ajusta la probabilidad. No usa BioBERT ni forma parte del modelo evaluado en la tesis. En la tesis, BioBERT se evaluó solo en forma exploratoria (sección 4.4) y no mejoró el desempeño (DeLong p=0.547).",
+        "demo_prob_label":  "Probabilidad ajustada por palabras clave (demostración)",
+        "demo_need_pred":   "Primero calcula una predicción en la pestaña 1. La demostración parte de esa probabilidad del modelo final y le aplica el ajuste por palabras clave.",
+        "demo_base_lbl":    "Probabilidad del modelo final (pestaña 1)",
+        "demo_btn":         "Ejecutar demostración",
+        "demo_no_note":     "Escribe una nota clínica para ejecutar la demostración.",
         "empty_text":       "Ingresa los datos del paciente",
         "empty_sub":        "El resultado aparecerá aquí al presionar **Calcular predicción**",
 
@@ -160,7 +215,7 @@ TR = {
         "tab2_missing":     "Ejecuta `python scripts/generar_figuras_4_3_4_4.py` para generar.",
 
         # Tab 3
-        "tab3_caption":     "Tabla comparativa de los **9 modelos evaluados** sobre el conjunto de prueba independiente (n = 1,885). El modelo final **Ensemble_top3** fue seleccionado por calibración óptima (HL p > 0.5), no por máxima AUC.",
+        "tab3_caption":     "Resultados comparativos de los **9 modelos candidatos** y de la logística de referencia (Zhang 1A) sobre el conjunto de prueba (n = 1,885), separado del entrenamiento y de la calibración aunque utilizado en la selección final (Tabla 4.11 de la tesis). Criterio de selección: AUC-ROC > 0.90 con calibración aceptable (HL p > 0.05); **Ensemble_top3** es el único que cumple ambos. Stacking_top3 tiene mayor AUC, pero HL p < 0.001.",
         "tab3_missing":     "Tabla no disponible. Ejecuta el notebook `sepsis_v21_final.ipynb`.",
 
         # Tab 4
@@ -172,7 +227,7 @@ TR = {
         "tab4_ours_lbl":    "Nuestra cohorte:",
         "tab4_mortality":   "mortalidad",
         "tab4_pacientes":   "pacientes",
-        "tab4_flow_title":  "Selección de cohorte · Sepsis/SAD",
+        "tab4_flow_title":  "Selección de cohorte · Sepsis, con o sin SAD",
         "tab4_step_1":      "Dataset inicial MIMIC-IV",
         "tab4_step_2":      "Diagnóstico sepsis (ICD-10)",
         "tab4_step_3":      "Sepsis-3: SOFA ≥ 2",
@@ -182,7 +237,7 @@ TR = {
         "tab4_step_7":      "✓ Cohorte final",
 
         # Tab 5
-        "tab5_intro":       "El **Modelo A + Notas** combina la predicción del modelo estructurado con un análisis textual de la nota clínica:",
+        "tab5_intro":       "Esta **demostración** toma la probabilidad del modelo final y le aplica un ajuste por palabras clave detectadas en la nota clínica:",
         "tab5_step_1":      "**Traducción automática** ES → EN mediante `deep-translator` (motor: Google Translate).",
         "tab5_step_2":      "**Detección de señales clínicas** sobre el texto en inglés:",
         "tab5_severe":      "🔴 **Severas**",
@@ -193,10 +248,10 @@ TR = {
         "tab5_protective":  "🟢 **Protectoras**",
         "tab5_protective_ex":"stable, improving, extubated, responding to treatment, etc.",
         "tab5_step_3":      "**Ajuste logit** del modelo base según las señales detectadas (suma de pesos × 4).",
-        "tab5_note":        "> En la versión completa de la tesis, este ajuste sintáctico es reemplazado por **BioBERT embeddings** que capturan contexto semántico, no solo presencia de keywords.",
+        "tab5_note":        "> **Demostración didáctica, no validada.** Este ajuste por palabras clave no reproduce el brazo BioBERT + PCA de la tesis. En la tesis, BioBERT se evaluó solo como configuración comparativa (OE02): en la comparación pareada del mismo ensamble calibrado no mejoró la discriminación (AUC 0.883 con BioBERT, 184 features, frente a 0.886 sin notas, 34 features; DeLong z = 0.601, p = 0.547) y no forma parte del modelo final. Ese brazo es exploratorio: las notas de MIMIC-IV son en su mayoría de alta y el PCA se ajustó con todas las notas.",
 
         # Footer
-        "footer":           "**Herramienta de apoyo clínico** — No reemplaza el juicio médico · Modelo Ensemble_top3 v21 sobre MIMIC-IV v3.1 · Zhang et al. (2024) · **UPCH** · Facultad de Ciencias e Ingeniería · 2026",
+        "footer":           "<b>Herramienta académica</b> — No reemplaza el juicio médico · App v8 · Modelo Ensemble_top3 v21 sobre MIMIC-IV v3.1 · Zhang et al. (2024) · <b>UPCH</b> · Facultad de Ciencias e Ingeniería · 2026",
 
         # Alerts (clinical)
         "alert_alb":        "Albúmina < 2.5 g/dL",
@@ -210,7 +265,7 @@ TR = {
 
     "en": {
         # Page title
-        "page_title":  "28-Day Mortality Predictor · Sepsis / SAD",
+        "page_title":  "28-Day Mortality Predictor · Sepsis, with or without SAD",
         "page_sub_1":  "School of Sciences and Engineering",
         "page_sub_2":  "Ensemble_top3 model",
         "page_sub_n":  "patients",
@@ -220,7 +275,15 @@ TR = {
         "tab2": "📈  2. Model performance",
         "tab3": "🏆  3. Model comparison",
         "tab4": "🧬  4. Study cohort",
-        "tab5": "🧠  5. How Model A + Notes works",
+        "tab5": "🧠  5. Keyword-based demo (not validated)",
+
+        # Banners / subtitles v7
+        "retro_banner":     "Retrospective, academic use: the model was evaluated on historical data (MIMIC-IV) and uses total ICU length of stay. It is not validated for early prediction or admission triage.",
+        "thesis_results_sub":"Results reported in the thesis (test set, n=1,885)",
+        "thesis_cohort_sub": "Results reported in the thesis (full cohort, n=12,564; test set, n=1,885)",
+        "flow_title":       "Flow",
+        "flow_text":        "Input (5 mandatory + 27 optional) → Processing (imputation, scaling, 8 derived, 3 calibrated classifiers, averaging) → Output (probability, category, per-classifier detail)",
+        "app_version_lbl":  "App version",
 
         # Sidebar
         "sb_auc":         "Validated AUC",
@@ -240,8 +303,10 @@ TR = {
 
         # Form
         "patient_data":     "Patient data",
-        "patient_data_help":"The **5 core variables** are mandatory. The clinical note is optional and activates **Model A + Notes**.",
-        "input_icu":        "ICU length of stay (days) · X1",
+        "patient_data_help":"The **5 core variables** are mandatory; the rest are optional and imputed if not entered.",
+        "input_icu":        "Total ICU length of stay (days) – known at discharge",
+        "icu_help":         "The model uses total length of stay; the prediction therefore corresponds to ICU discharge, not admission.",
+        "icu_warn":         "ICU length of stay is the total duration of the episode and is only known at discharge. The prediction is therefore a retrospective assessment, not an admission alert. Without this variable the AUC drops from 0.900 to 0.883 (sensitivity analysis, section 4.6.3).",
         "input_hb":         "Hemoglobin (g/dL) · X2",
         "input_alb":        "Albumin (g/dL) · X3",
         "input_aptt":       "aPTT (seconds) · X4",
@@ -251,7 +316,7 @@ TR = {
         "input_sofa":       "SOFA score",
         "input_lact":       "Lactate (mmol/L)",
         "input_creat":      "Creatinine (mg/dL)",
-        "note_section":     "📝 Clinical note (Model A)",
+        "note_section":     "Clinical note (demo)",
         "note_label_active":"Write clinical note in English · direct input to model",
         "note_placeholder": "Example: 72-year-old male with septic shock of pulmonary origin, hypotension refractory to norepinephrine, progressive oliguria and lactate 6.2. Orotracheal intubation.",
         "note_translating": "Translating...",
@@ -261,27 +326,57 @@ TR = {
 
         # Result
         "result_section":   "Prediction result",
-        "model_a_name":     "Model A · No notes",
-        "model_b_name":     "Model A + Notes",
-        "model_b_empty":    "No clinical note · write a note in the form to activate textual enrichment",
-        "verdict_vive":     "SURVIVES",
-        "verdict_muere":    "DIES",
+        "model_final_name": "Final model · Ensemble_top3",
+        "model_b_name":     "Keyword-based demo (not validated)",
+        "below_threshold":  "Risk below the threshold ({thr:.4f})",
+        "above_threshold":  "Risk above the threshold ({thr:.4f})",
         "risk_prefix":      "Risk",
         "risk_low":         "LOW",
         "risk_mod":         "MODERATE",
         "risk_high":        "HIGH",
         "risk_crit":        "CRITICAL",
-        "death_risk_label":   "28-day death risk",
-        "survival_prob_label":"Survival probability",
-        "card_a_foot":      "5 Zhang variables + extras · No textual information · Threshold",
+        "death_prob_label": "Estimated probability of death at 28 days",
+        "natural_freq":     "Among 100 patients with a similar profile, approximately {n} would be expected to die within 28 days.",
+        "model_range":      "Range across models: {lo:.1f}% – {hi:.1f}%",
+        "model_range_sub":  "XGBoost, LightGBM and ExtraTrees",
+        "result_disclaimer":"Probabilistic estimate for academic purposes. It is not an individual prognosis and does not replace clinical judgment.",
+        "card_final_foot":  "5 Zhang variables + optional · no textual information · Youden threshold",
         "card_b_signals":   "signals detected",
-        "card_b_no_signals":"No clinical note active",
         "card_b_foot_sep":  "· Threshold",
-        "delta_label":      "Clinical note contribution · Δ (B − A)",
+        "delta_label":      "Demo note adjustment · Δ (demo − final model)",
         "delta_higher":     "The note suggests higher clinical severity",
         "delta_lower":      "The note suggests clinical improvement",
         "delta_neutral":    "The note does not significantly modify the prediction",
-        "alerts_section":   "⚠ Clinical alerts detected",
+        "alerts_section":   "Clinical alerts detected",
+        "per_member_section":"Per-classifier detail · probability of each base model",
+        "per_member_foot":  "Final ensemble = equal average of the 3 cascade-calibrated classifiers (Platt + isotonic).",
+        "download_btn":     "Download result (JSON)",
+
+        # Imputation / reliability
+        "count_entered":    "Entered",
+        "count_imputed":    "Imputed",
+        "imp_base":         "{x} of {n} variables were entered; the system estimated the rest ({y}, {p:.0f}%).",
+        "imp_low":          "Low imputation level: most of the information was entered.",
+        "imp_mid":          "At this imputation level model calibration is lost and discrimination drops from what was reported; the prediction is less reliable.",
+        "imp_high_auc":     "At this imputation level model performance is lower than reported (AUC {z:.3f} in the test with only 5 variables) and it tends to underestimate risk. Use the result only as an academic reference.",
+        "imp_high_noauc":   "At this imputation level the prediction relies mostly on the imputer and may be less accurate than reported in the thesis. Use the result only as an academic reference.",
+        "imp_summary":      "Entered {x}/{n} · imputed {y} ({p:.0f}%)",
+        "imputed_expander": "Imputed variables",
+        "imputed_caption":  "Values estimated by the imputer (IterativeImputer + BayesianRidge, fitted on training data). The imputer runs before scaling, so values are shown in clinical units.",
+        "imputed_none":     "No imputed variables: all 32 were entered.",
+        "imputed_col_var":  "Variable",
+        "imputed_col_val":  "Estimated value",
+        "imputed_col_unit": "Unit",
+
+        # Demo (tab 5)
+        "demo_warning":     "Keyword-based demo feature. It is not part of the final predictive model nor of the BioBERT arm evaluated in the thesis.",
+        "demo_try_title":   "Try the demo",
+        "demo_caption":     "This feature looks for {k} keywords in the translated note and adjusts the probability. It does not use BioBERT and is not part of the model evaluated in the thesis. In the thesis, BioBERT was evaluated only exploratorily (section 4.4) and did not improve performance (DeLong p=0.547).",
+        "demo_prob_label":  "Keyword-adjusted probability (demo)",
+        "demo_need_pred":   "First compute a prediction in tab 1. The demo starts from that final-model probability and applies the keyword adjustment.",
+        "demo_base_lbl":    "Final model probability (tab 1)",
+        "demo_btn":         "Run demo",
+        "demo_no_note":     "Write a clinical note to run the demo.",
         "empty_text":       "Enter the patient data",
         "empty_sub":        "Result will appear here when you press **Calculate prediction**",
 
@@ -297,7 +392,7 @@ TR = {
         "tab2_missing":     "Run `python scripts/generar_figuras_4_3_4_4.py` to generate.",
 
         # Tab 3
-        "tab3_caption":     "Comparison table of the **9 models evaluated** on the independent test set (n = 1,885). The final **Ensemble_top3** model was selected for optimal calibration (HL p > 0.5), not for maximum AUC.",
+        "tab3_caption":     "Comparative results of the **9 candidate models** and the reference logistic model (Zhang 1A) on the test set (n = 1,885), separate from training and calibration but used in the final selection (thesis Table 4.11). Selection criterion: AUC-ROC > 0.90 with acceptable calibration (HL p > 0.05); **Ensemble_top3** is the only one meeting both. Stacking_top3 has a higher AUC but HL p < 0.001.",
         "tab3_missing":     "Table not available. Run the `sepsis_v21_final.ipynb` notebook.",
 
         # Tab 4
@@ -309,7 +404,7 @@ TR = {
         "tab4_ours_lbl":    "Our cohort:",
         "tab4_mortality":   "mortality",
         "tab4_pacientes":   "patients",
-        "tab4_flow_title":  "Cohort selection · Sepsis/SAD",
+        "tab4_flow_title":  "Cohort selection · Sepsis, with or without SAD",
         "tab4_step_1":      "Initial MIMIC-IV dataset",
         "tab4_step_2":      "Sepsis diagnosis (ICD-10)",
         "tab4_step_3":      "Sepsis-3: SOFA ≥ 2",
@@ -319,7 +414,7 @@ TR = {
         "tab4_step_7":      "✓ Final cohort",
 
         # Tab 5
-        "tab5_intro":       "**Model A + Notes** combines the structured model prediction with a textual analysis of the clinical note:",
+        "tab5_intro":       "This **demo** takes the final-model probability and applies a keyword-based adjustment from the clinical note:",
         "tab5_step_1":      "**Automatic translation** ES → EN via `deep-translator` (engine: Google Translate).",
         "tab5_step_2":      "**Clinical signal detection** on the English text:",
         "tab5_severe":      "🔴 **Severe**",
@@ -330,10 +425,10 @@ TR = {
         "tab5_protective":  "🟢 **Protective**",
         "tab5_protective_ex":"stable, improving, extubated, responding to treatment, etc.",
         "tab5_step_3":      "**Logit adjustment** of the base model according to detected signals (sum of weights × 4).",
-        "tab5_note":        "> In the full thesis version, this syntactic adjustment is replaced by **BioBERT embeddings** that capture semantic context, not just keyword presence.",
+        "tab5_note":        "> **Didactic demonstration, not validated.** This keyword adjustment does not reproduce the thesis BioBERT + PCA arm. In the thesis, BioBERT was evaluated only as a comparative configuration (SO02): in the paired comparison of the same calibrated ensemble it did not improve discrimination (AUC 0.883 with BioBERT, 184 features, vs. 0.886 without notes, 34 features; DeLong z = 0.601, p = 0.547) and it is not part of the final model. That arm is exploratory: MIMIC-IV notes are mostly discharge notes and the PCA was fitted on all notes.",
 
         # Footer
-        "footer":           "**Clinical decision support tool** — Does not replace medical judgment · Ensemble_top3 model v21 on MIMIC-IV v3.1 · Zhang et al. (2024) · **UPCH** · School of Sciences and Engineering · 2026",
+        "footer":           "<b>Academic tool</b> — Does not replace medical judgment · App v8 · Ensemble_top3 model v21 on MIMIC-IV v3.1 · Zhang et al. (2024) · <b>UPCH</b> · School of Sciences and Engineering · 2026",
 
         # Alerts
         "alert_alb":        "Albumin < 2.5 g/dL",
@@ -490,6 +585,32 @@ section[data-testid="stSidebar"] img {{ max-width: 200px !important; height: aut
 .result-card-foot {{
     font-size: 11px; color: {TEXT_MUTED}; margin-top: auto;
     padding-top: 10px; line-height: 1.4;
+}}
+.result-card-label {{
+    font-size: 12px; font-weight: 700; color: {TEXT_SECONDARY};
+    text-transform: uppercase; letter-spacing: 0.6px; margin: 6px 0 4px;
+}}
+.result-card-thr {{
+    font-size: 14px; font-weight: 700; margin: 8px 0 8px; line-height: 1.3;
+}}
+.thr-below {{ color: {RISK_LOW_TEXT}; }}
+.thr-above {{ color: {RISK_HIGH_TEXT}; }}
+.result-card-freq {{
+    font-size: 13px; color: {TEXT_PRIMARY}; line-height: 1.5;
+    margin: 12px auto 4px; max-width: 460px;
+}}
+.result-card-range {{
+    font-size: 12px; color: {TEXT_SECONDARY}; margin-top: 6px;
+}}
+.result-card-range b {{ font-family: 'JetBrains Mono', monospace; color: {TEXT_PRIMARY}; }}
+.result-disclaimer {{
+    font-size: 11.5px; color: {TEXT_SECONDARY}; font-style: italic;
+    background: {SURFACE_TINT}; border: 1px solid {BORDER};
+    border-radius: 8px; padding: 8px 12px; margin: 4px 0 10px; text-align: center;
+}}
+.thesis-sub {{
+    font-size: 12px; color: {TEXT_SECONDARY}; font-style: italic;
+    margin: -6px 0 14px;
 }}
 
 .delta-card {{
@@ -834,7 +955,8 @@ ARTIFACTS = ROOT / "artifacts"
 def get_translator():
     try:
         from deep_translator import GoogleTranslator
-        # No hacer traducción de prueba; solo crear el objeto
+        # Sin traducción de prueba: si Google bloquea la IP, el fallo se
+        # informa al traducir la nota (pestaña 5), no en cada carga.
         return GoogleTranslator(source="es", target="en")
     except Exception:
         return None
@@ -860,7 +982,7 @@ def load_models():
             models["ensemble"] = joblib.load(app_model_dir / "ensemble_top3.joblib")
             models["mice"]     = joblib.load(app_model_dir / "mice.joblib")
             models["scaler"]   = joblib.load(app_model_dir / "scaler.joblib")
-            meta = json.loads((app_model_dir / "meta.json").read_text())
+            meta = json.loads((app_model_dir / "meta.json").read_text(encoding="utf-8"))
             models["meta"]       = meta
             models["features"]   = meta.get("features_all", ALL_COLS)
             models["threshold"]  = meta.get("threshold_youden", MODEL_META["umbral"])
@@ -908,32 +1030,31 @@ def predict_ensemble(vals: dict) -> dict:
         prob = _simulate_fallback(vals)
         return {
             "prob": prob, "per_member": {}, "threshold": FINAL_THR,
-            "verdict": int(prob >= FINAL_THR), "derived": {}, "mode": "demo",
+            "verdict": int(prob >= FINAL_THR), "derived": {}, "imputed": {}, "mode": "demo",
         }
 
-    # Paso 3 PRIMERO: feature engineering desde inputs estructurales del formulario
-    row_struct = pd.DataFrame([{f: vals.get(f, np.nan) for f in FEATS_STRUCT}])
-    row_fe = add_clinical_features(row_struct)
-
-    # Asegurar que todas las features estén presentes en el orden canónico
-    X_row = row_fe[FEATURES].astype(float).values  # shape (1, 40)
-
-    # Paso 1: MICE imputation
-    X_imp = MODELS["mice"].transform(X_row)
-
-    # Paso 2: StandardScaler
-    X_scl = MODELS["scaler"].transform(X_imp)
-
-    # Pasos 4 y 5: predicción individual + ensemble por promedio igual
-    ensemble = MODELS["ensemble"]
-    per_member = {name: float(p[0]) for name, p in ensemble.predict_proba_per_member(X_scl).items()}
-    prob = float(ensemble.predict_proba(X_scl)[0, 1])
+    # Pipeline compartido con los scripts de evaluación (src/inference.py):
+    # 8 derivadas desde los crudos -> imputador -> escalador -> 3 calibrados -> promedio
+    out = predict_from_raw(MODELS, pd.DataFrame([{f: vals.get(f, np.nan) for f in FEATS_STRUCT}]),
+                           features=FEATURES)
+    X_row, X_imp = out["X_raw"], out["X_imp"]
+    per_member = {name: float(p[0]) for name, p in out["per_member"].items()}
+    prob = float(out["prob"][0])
 
     # Paso 6: clasificación con umbral Youden
     verdict = int(prob >= FINAL_THR)
 
     # Extraer derivadas para mostrar al usuario
-    derived = {col: float(row_fe[col].iloc[0]) for col in FE_COLS if col in row_fe.columns}
+    derived = {col: float(out["derived"][col].iloc[0]) for col in out["derived"].columns}
+
+    # Solo lectura (v7): valores que el imputador asignó a las variables
+    # estructurales no ingresadas. El imputador opera ANTES del escalador, por lo
+    # que X_imp ya está en unidades clínicas. No altera la predicción.
+    imputed = {
+        f: float(X_imp[0, FEATURES.index(f)])
+        for f in FEATS_STRUCT
+        if f in FEATURES and np.isnan(X_row[0, FEATURES.index(f)])
+    }
 
     return {
         "prob": prob,
@@ -941,6 +1062,7 @@ def predict_ensemble(vals: dict) -> dict:
         "threshold": FINAL_THR,
         "verdict": verdict,
         "derived": derived,
+        "imputed": imputed,
         "mode": "real",
     }
 
@@ -966,6 +1088,8 @@ NOTE_KEYWORDS = {
         "hemodynamically compensated": -0.05,
     },
 }
+
+N_KEYWORDS = sum(len(v) for v in NOTE_KEYWORDS.values())  # 38
 
 def detect_keywords(english_note: str):
     if not english_note: return 0.0, []
@@ -1040,6 +1164,15 @@ with st.sidebar:
     </div>
     """, unsafe_allow_html=True)
 
+    if DEMO:
+        st.error(("**Modelo real no cargado: modo DEMO.** Las predicciones son heurísticas, no del "
+                  "Ensemble_top3. Verifique artifacts/app_model_v21/ensemble_top3.joblib.")
+                 if LANG == "es" else
+                 ("**Real model not loaded: DEMO mode.** Predictions are heuristic, not from "
+                  "Ensemble_top3. Check artifacts/app_model_v21/ensemble_top3.joblib."))
+        if MODELS.get("error"):
+            st.caption(MODELS["error"])
+
     if TRANSLATOR is None and LANG == "es":
         st.warning(t("sb_translator_warn"))
 
@@ -1047,13 +1180,24 @@ with st.sidebar:
     st.markdown(f"""
     <div style="padding: 6px 0;">
       <div class="sb-row"><span class="lbl">{t("sb_model")}</span><span class="val">Ensemble_top3</span></div>
-      <div class="sb-row"><span class="lbl">{t("sb_cohort")}</span><span class="val">{MODEL_META["n_train"]:,}</span></div>
+      <div class="sb-row"><span class="lbl">{t("sb_cohort")}</span><span class="val">{MODEL_META["n_cohort"]:,}</span></div>
       <div class="sb-row"><span class="lbl">{t("sb_prev")}</span><span class="val">{MODEL_META["prevalencia"]*100:.1f}%</span></div>
       <div class="sb-row"><span class="lbl">{t("sb_sens")}</span><span class="val">{MODEL_META["sens"]*100:.1f}%</span></div>
       <div class="sb-row"><span class="lbl">{t("sb_esp")}</span><span class="val">{MODEL_META["esp"]*100:.1f}%</span></div>
+      <div class="sb-row"><span class="lbl">Kappa</span><span class="val">{MODEL_META["kappa"]:.3f}</span></div>
       <div class="sb-row"><span class="lbl">{t("sb_hlp")}</span><span class="val">{MODEL_META["hl_p"]:.3f}</span></div>
-      <div class="sb-row"><span class="lbl">{t("sb_threshold")}</span><span class="val">{MODEL_META["umbral"]:.3f}</span></div>
+      <div class="sb-row"><span class="lbl">{t("sb_threshold")}</span><span class="val">{MODEL_META["umbral"]:.4f}</span></div>
       <div class="sb-row"><span class="lbl">{t("sb_updated")}</span><span class="val">{fecha}</span></div>
+      <div class="sb-row"><span class="lbl">{t("app_version_lbl")}</span><span class="val">{APP_VERSION}</span></div>
+    </div>
+    """, unsafe_allow_html=True)
+
+    # Flujo entrada → procesamiento → salida (Obs. 5)
+    st.markdown(f"""
+    <div style="margin-top: 10px; padding: 10px 12px; background: {SURFACE_TINT};
+                border: 1px solid {BORDER}; border-left: 3px solid {UPCH_GOLD};
+                border-radius: 0 8px 8px 0; font-size: 11px; color: {TEXT_SECONDARY}; line-height: 1.55;">
+      <b style="color: {UPCH_PRIMARY};">{t("flow_title")}:</b> {t("flow_text")}
     </div>
     """, unsafe_allow_html=True)
 
@@ -1089,6 +1233,106 @@ def risk_tier(p):
     if p < 0.60:  return (t("risk_high"), "high", RISK_HIGH)
     return            (t("risk_crit"), "crit", RISK_CRIT)
 
+# Etiquetas y unidades clínicas de las 32 variables estructurales (para la
+# lista de variables imputadas). (ES, EN, unidad)
+VAR_LABELS = {
+    "age":              ("Edad", "Age", "años"),
+    "icu_los_days":     ("Estancia total en UCI", "Total ICU stay", "días"),
+    "sofa_score":       ("SOFA score", "SOFA score", "pts"),
+    "albumin":          ("Albúmina", "Albumin", "g/dL"),
+    "hemoglobin":       ("Hemoglobina", "Hemoglobin", "g/dL"),
+    "aptt":             ("aPTT", "aPTT", "s"),
+    "total_bilirubin":  ("Bilirrubina total", "Total bilirubin", "mg/dL"),
+    "wbc":              ("Leucocitos (WBC)", "WBC", "×10⁹/L"),
+    "platelets":        ("Plaquetas", "Platelets", "×10³/μL"),
+    "hematocrit":       ("Hematocrito", "Hematocrit", "%"),
+    "inr":              ("INR", "INR", ""),
+    "creatinine":       ("Creatinina", "Creatinine", "mg/dL"),
+    "bun":              ("BUN", "BUN", "mg/dL"),
+    "sodium":           ("Sodio", "Sodium", "mEq/L"),
+    "potassium":        ("Potasio", "Potassium", "mEq/L"),
+    "chloride":         ("Cloruro", "Chloride", "mEq/L"),
+    "bicarbonate":      ("Bicarbonato", "Bicarbonate", "mEq/L"),
+    "glucose":          ("Glucosa", "Glucose", "mg/dL"),
+    "calcium":          ("Calcio", "Calcium", "mg/dL"),
+    "aniongap":         ("Anion gap", "Anion gap", "mEq/L"),
+    "alt":              ("ALT", "ALT", "U/L"),
+    "ast":              ("AST", "AST", "U/L"),
+    "alp":              ("ALP", "ALP", "U/L"),
+    "bilirubin_direct": ("Bilirrubina directa", "Direct bilirubin", "mg/dL"),
+    "pt":               ("PT", "PT", "s"),
+    "lactate":          ("Lactato", "Lactate", "mmol/L"),
+    "ph":               ("pH", "pH", ""),
+    "heart_rate":       ("Frecuencia cardiaca", "Heart rate", "lpm"),
+    "mean_bp":          ("Presión arterial media", "Mean BP", "mmHg"),
+    "sbp":              ("Presión arterial sistólica", "SBP", "mmHg"),
+    "resp_rate":        ("Frecuencia respiratoria", "Respiratory rate", "rpm"),
+    "spo2":             ("SpO₂", "SpO₂", "%"),
+}
+
+# Advertencia graduada por porcentaje de imputación (obs. 2, Mg. Pérez).
+# Cortes fijados con la prueba de robustez (scripts/robustez_faltantes.py,
+# resultados/robustez/, conjunto de prueba n=1,885, MCAR 20 semillas). El % se
+# compara con el faltante real de esa prueba, que es lo que la app imputa:
+#   ~30 % faltante real: AUC 0.867, pero HL p < 0.05 en 65 % de las semillas;
+#   ~42 % faltante real: AUC 0.837 (< 0.85) y HL p < 0.05 en todas;
+#   ~71 % faltante real: AUC 0.748 y sensibilidad 0.482 (< 0.50).
+IMPUTATION_CUTS = (0.30, 0.70)
+# AUC del escenario S-App (solo las 5 variables obligatorias), misma prueba.
+SAPP_AUC = 0.726
+N_STRUCT = 32
+
+def reliability_level(n_entered: int):
+    """Nivel de imputación: 'low' (<= 30 %), 'mid' (> 30 %), 'high' (>= 70 %). No bloquea."""
+    pct_imp = (N_STRUCT - n_entered) / N_STRUCT
+    if pct_imp >= IMPUTATION_CUTS[1]: return "high"
+    if pct_imp > IMPUTATION_CUTS[0]:  return "mid"
+    return "low"
+
+def imputation_alert(n_entered: int):
+    """Muestra la advertencia graduada (st.info / st.warning / st.error)."""
+    n_imp = N_STRUCT - n_entered
+    pct = n_imp / N_STRUCT * 100
+    lvl = reliability_level(n_entered)
+    base = t("imp_base").format(x=n_entered, n=N_STRUCT, y=n_imp, p=pct)
+    if lvl == "high":
+        tail = (t("imp_high_auc").format(z=SAPP_AUC) if SAPP_AUC is not None
+                else t("imp_high_noauc"))
+        st.error(f"{base} {tail}")
+    elif lvl == "mid":
+        st.warning(f"{base} {t('imp_mid')}")
+    else:
+        st.info(f"{base} {t('imp_low')}")
+
+def demo_card_html(prob, detected):
+    """Recuadro de la demostración por palabras clave.
+
+    Formato visual distinto al del modelo final (gris, borde punteado, sin
+    colores de riesgo, sin categoría ni posición frente al umbral) para que no
+    se confunda con la predicción validada.
+    """
+    pills = "".join(
+        f'<span class="kw-pill">{kw}</span>' for kw, _ in (detected or [])[:8])
+    return f"""
+    <div style="background: repeating-linear-gradient(135deg, {SURFACE_TINT}, {SURFACE_TINT} 10px,
+                #EEF1F5 10px, #EEF1F5 20px);
+                border: 2px dashed {BORDER_STRONG}; border-radius: 12px;
+                padding: 16px 18px; text-align: center; margin-bottom: 10px;">
+      <div style="display:inline-block; font-size:10px; font-weight:800; letter-spacing:0.8px;
+                  text-transform:uppercase; color:{TEXT_SECONDARY}; background:white;
+                  border:1px solid {BORDER_STRONG}; border-radius:999px; padding:3px 10px;">
+        {t("model_b_name")}
+      </div>
+      <div style="font-size:12px; color:{TEXT_SECONDARY}; margin-top:10px;">{t("demo_prob_label")}</div>
+      <div style="font-family:'JetBrains Mono', monospace; font-size:30px; font-weight:700;
+                  color:{TEXT_SECONDARY}; margin-top:2px;">{prob*100:.1f}%</div>
+      <div class="kw-pills">{pills}</div>
+      <div style="font-size:11px; color:{TEXT_MUTED}; margin-top:8px;">
+        {len(detected or [])} {t("card_b_signals")}
+      </div>
+    </div>
+    """
+
 ALERTAS_RULES = [
     ("albumin","<=",2.5,"red","alert_alb"),
     ("total_bilirubin",">=",2.0,"yellow","alert_bili"),
@@ -1109,76 +1353,53 @@ def get_alertas(vals):
         except: pass
     return out
 
-def result_card_html(name, tag_class, prob, threshold, has_note=False, detected=None):
-    """Card de resultado.
+def result_card_html(name, tag_class, prob, threshold, per_member=None, detected=None, foot=None):
+    """Card de resultado (v7, presentación probabilística).
 
-    `prob` es la probabilidad de muerte a 28 días (lo que sale del modelo).
-    El número grande mostrado es coherente con el verdict:
-      - Si prob < umbral → predicción VIVE → muestra P(supervivencia) grande
-      - Si prob >= umbral → predicción MUERE → muestra P(muerte) grande
+    `prob` es la probabilidad de muerte a 28 días (lo que sale del modelo) y se
+    muestra SIEMPRE como métrica principal, sin invertirla a supervivencia ni
+    traducirla a un veredicto determinista. Se acompaña de:
+      - posición respecto al umbral de Youden,
+      - categoría de riesgo (BAJO / MODERADO / ALTO / CRÍTICO, cortes sin cambio),
+      - lectura en frecuencia natural (N de cada 100),
+      - rango entre clasificadores base (si `per_member` está disponible).
     """
     tier_name, tier_cls, tier_color = risk_tier(prob)
-    vive = prob < threshold
+    pct = prob * 100
+    above = prob >= threshold
+    thr_txt = t("above_threshold" if above else "below_threshold").format(thr=threshold)
+    thr_cls = "thr-above" if above else "thr-below"
+    n_per_100 = int(round(prob * 100))
 
-    if vive:
-        big_pct  = (1 - prob) * 100      # probabilidad de supervivencia
-        sub_pct  = prob * 100            # riesgo de muerte
-        sub_lbl  = t("death_risk_label")
-        emoji    = "😊"
-        verdict_word = t("verdict_vive")
-        verdict_cls  = "verdict-vive"
-    else:
-        big_pct  = prob * 100            # probabilidad de muerte
-        sub_pct  = (1 - prob) * 100      # probabilidad de supervivencia
-        sub_lbl  = t("survival_prob_label")
-        emoji    = "💀"
-        verdict_word = t("verdict_muere")
-        verdict_cls  = "verdict-muere"
+    range_html = ""
+    if per_member:
+        vals_pm = [v * 100 for v in per_member.values()]
+        rng = t("model_range").format(lo=min(vals_pm), hi=max(vals_pm))
+        range_html = (f'<div class="result-card-range"><b>{rng}</b>'
+                      f'<br><span style="font-size:11px; color:{TEXT_MUTED};">'
+                      f'{t("model_range_sub")}</span></div>')
 
     kw_html = ""
-    if has_note and detected:
+    if detected:
         pills = []
         for kw, sev in detected[:8]:
             cls = "severe" if sev == "severe" else "protect" if sev == "protective" else ""
             pills.append(f'<span class="kw-pill {cls}">{kw}</span>')
         kw_html = f'<div class="kw-pills">{"".join(pills)}</div>'
 
-    if tag_class == "a":
-        foot = f"{t('card_a_foot')} {threshold:.3f}"
-    else:
-        n_sig = len(detected) if detected else 0
-        info = f"{n_sig} {t('card_b_signals')}" if has_note else t('card_b_no_signals')
-        foot = f"{info} {t('card_b_foot_sep')} {threshold:.3f}"
-
-    # Subtítulo con la probabilidad complementaria (informativo)
-    sub_html = f"""
-    <div style="font-size: 11px; color: {TEXT_SECONDARY}; margin-top: 6px;
-                font-family: 'Inter', sans-serif;">
-      {sub_lbl}: <b style="font-family:'JetBrains Mono', monospace; color: {TEXT_PRIMARY};">{sub_pct:.1f}%</b>
-    </div>
-    """
+    foot_html = f'<div class="result-card-foot">{foot}</div>' if foot else ""
 
     return f"""
     <div class="result-card modelo-{tag_class}">
       <span class="result-card-tag tag-{tag_class}">{name}</span>
-      <div class="result-card-icon">{emoji}</div>
-      <div class="result-card-prob" style="color:{tier_color};">{big_pct:.1f}<span class="unit">%</span></div>
-      <div class="result-card-verdict {verdict_cls}">{verdict_word}</div>
+      <div class="result-card-label">{t("death_prob_label")}</div>
+      <div class="result-card-prob" style="color:{tier_color};">{pct:.1f}<span class="unit">%</span></div>
+      <div class="result-card-thr {thr_cls}">{thr_txt}</div>
       <span class="result-card-tier tier-{tier_cls}">{t("risk_prefix")} {tier_name}</span>
-      {sub_html}
+      <div class="result-card-freq">{t("natural_freq").format(n=n_per_100)}</div>
+      {range_html}
       {kw_html}
-      <div class="result-card-foot">{foot}</div>
-    </div>
-    """
-
-def result_card_empty(name, tag_class, msg):
-    return f"""
-    <div class="result-card modelo-{tag_class}" style="opacity: 0.55;">
-      <span class="result-card-tag tag-{tag_class}">{name}</span>
-      <div style="margin-top: 40px;">
-        <div style="font-size:42px; opacity:0.4;">◯</div>
-        <div style="font-size:13px; color:{TEXT_SECONDARY}; font-weight:600; margin-top:12px;">{msg}</div>
-      </div>
+      {foot_html}
     </div>
     """
 
@@ -1191,7 +1412,7 @@ st.markdown(f"""
   <h1>{t("page_title")}</h1>
   <div class="page-sub">
     <span class="acc">UPCH</span> · {t("page_sub_1")} ·
-    {t("page_sub_2")} ({MODEL_META["version"]}) · n = {MODEL_META["n_train"]:,} {t("page_sub_n")}
+    {t("page_sub_2")} ({MODEL_META["version"]}) · App {APP_VERSION} · n = {MODEL_META["n_cohort"]:,} {t("page_sub_n")}
     <span class="auc">AUC <span class="gold">{MODEL_META["auc"]:.3f}</span></span>
   </div>
 </div>
@@ -1205,6 +1426,9 @@ st.markdown(f"""
   El juicio clínico del médico tratante prevalece siempre.
 </div>
 """, unsafe_allow_html=True)
+
+# Momento de predicción (Obs. 1): banner de uso retrospectivo
+st.info(t("retro_banner"))
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -1229,7 +1453,10 @@ with tab1:
                     unsafe_allow_html=True)
 
         # ═══ 5 VARIABLES CENTRALES (siempre visibles, obligatorias) ═══
-        icu    = st.number_input(t("input_icu"),  0.0, 90.0, 5.0, 0.5)
+        # Rangos fisiológicos plausibles (min/max): solo validan la entrada,
+        # no modifican el modelo. Estancia mínima 1 día = criterio de inclusión (> 24 h).
+        icu    = st.number_input(t("input_icu"),  1.0, 90.0, 5.0, 0.5, help=t("icu_help"))
+        st.caption(t("icu_warn"))
         hb     = st.number_input(t("input_hb"),   3.0, 20.0, 10.0, 0.1)
         alb    = st.number_input(t("input_alb"),  0.5, 6.0, 3.0, 0.05)
         aptt_v = st.number_input(t("input_aptt"), 10.0, 200.0, 35.0, 1.0)
@@ -1390,51 +1617,28 @@ with tab1:
                          if not (isinstance(v, float) and np.isnan(v)))
         _n_total = len(_struct_check)  # 32
         _n_imputed = _n_total - _n_entered
-        _pct = _n_entered / _n_total
-        _ind_color = RISK_LOW if _pct >= 0.6 else "#8C6235" if _pct >= 0.3 else UPCH_SECONDARY
+        _rel = reliability_level(_n_entered)
+        _ind_color = {"low": RISK_LOW_TEXT, "mid": RISK_MOD_TEXT, "high": RISK_HIGH_TEXT}[_rel]
 
         st.markdown(f"""
         <div style="background: {SURFACE_TINT}; border: 1px solid {BORDER}; border-radius: 8px;
-                    padding: 10px 14px; margin: 12px 0; font-size: 12px;
+                    padding: 10px 14px; margin: 12px 0 8px; font-size: 12px;
                     display: flex; justify-content: space-between; align-items: center;">
           <span>
-            <span style="color: {TEXT_SECONDARY};">{_va("Variables ingresadas:", "Variables entered:")}</span>
+            <span style="color: {TEXT_SECONDARY};">{_va("Variables", "Variables")}</span>
             <span style="font-family:'JetBrains Mono', monospace; font-weight:700;
                          color: {_ind_color}; margin-left: 6px;">{_n_entered}/{_n_total}</span>
           </span>
-          <span style="color: {TEXT_MUTED};">
-            {_n_imputed} {_va("serán imputadas por MICE", "will be imputed by MICE")}
+          <span style="color: {TEXT_PRIMARY};">
+            {t("count_entered")}: <b style="font-family:'JetBrains Mono', monospace;">{_n_entered}</b>
+            &nbsp;|&nbsp;
+            {t("count_imputed")}: <b style="font-family:'JetBrains Mono', monospace;">{_n_imputed}</b>
           </span>
         </div>
         """, unsafe_allow_html=True)
 
-        st.markdown('<div style="height: 8px;"></div>', unsafe_allow_html=True)
-        st.markdown(f'<div class="sec-label">{t("note_section")}</div>', unsafe_allow_html=True)
-
-        # Nota clínica — directa en el idioma activo
-        nota_en = ""
-        nota_input = st.text_area(
-            t("note_label_active"),
-            height=110,
-            placeholder=t("note_placeholder"),
-            key=f"nota_input_{LANG}",
-        )
-
-        if LANG == "es":
-            if nota_input and nota_input.strip():
-                with st.spinner(t("note_translating")):
-                    nota_en = translate_es_en(nota_input)
-                if nota_en:
-                    st.markdown(f"""
-                    <div class="translate-box">
-                      <div class="translate-label">{t("translation_label")}</div>
-                      {nota_en}
-                    </div>
-                    """, unsafe_allow_html=True)
-                else:
-                    st.warning(t("translation_failed"))
-        else:
-            nota_en = nota_input
+        # Advertencia graduada por % de imputación (en vivo) · no bloquea la predicción
+        imputation_alert(_n_entered)
 
         st.markdown('<div style="height: 14px;"></div>', unsafe_allow_html=True)
         btn = st.button(t("btn_calculate"), type="primary", width="stretch")
@@ -1464,72 +1668,39 @@ with tab1:
         if btn:
             ensemble_result = predict_ensemble(vals)
             st.session_state["last"] = {
-                "vals":     vals.copy(),
-                "nota_en":  nota_en,
-                "result":   ensemble_result,
-                "p_A":      ensemble_result["prob"],
-                "p_B":      predict_with_note(vals, nota_en),
-                "alertas":  get_alertas(vals),
+                "vals":      vals.copy(),
+                "result":    ensemble_result,
+                "p_final":   ensemble_result["prob"],
+                "n_entered": _n_entered,
+                "alertas":   get_alertas(vals),
             }
+            # Un nuevo cálculo invalida la demostración previa de la pestaña 5
+            st.session_state.pop("demo_last", None)
 
         if "last" in st.session_state:
             r = st.session_state["last"]
-            p_A = r["p_A"]
-            p_B, _ = r["p_B"]
-            delta_pp = (p_B - p_A) * 100
-            has_note = bool(r["nota_en"])
-            _, detected = detect_keywords(r["nota_en"]) if has_note else (0.0, [])
-
-            cA, cB = st.columns(2, gap="small")
-            with cA:
-                st.markdown(result_card_html(
-                    t("model_a_name"), "a", p_A, FINAL_THR, has_note=False, detected=None
-                ), unsafe_allow_html=True)
-            with cB:
-                if has_note:
-                    st.markdown(result_card_html(
-                        t("model_b_name"), "b", p_B, FINAL_THR, has_note=True, detected=detected
-                    ), unsafe_allow_html=True)
-                else:
-                    st.markdown(result_card_empty(
-                        t("model_b_name"), "b", t("model_b_empty")
-                    ), unsafe_allow_html=True)
-
-            if has_note:
-                sign = "+" if delta_pp > 0 else ""
-                cls_d = "delta-up" if delta_pp > 0.5 else "delta-down" if delta_pp < -0.5 else "delta-zero"
-                arrow = "▲" if delta_pp > 0.5 else "▼" if delta_pp < -0.5 else "≈"
-                interp = (t("delta_higher") if delta_pp > 1
-                          else t("delta_lower") if delta_pp < -1
-                          else t("delta_neutral"))
-                st.markdown(f"""
-                <div class="delta-card">
-                  <div class="delta-label">{t("delta_label")}</div>
-                  <div class="delta-value {cls_d}">{arrow} {sign}{delta_pp:.1f} pp</div>
-                  <div style="font-size: 11px; color: {TEXT_MUTED}; margin-top: 4px;">{interp}</div>
-                </div>
-                """, unsafe_allow_html=True)
-
-            if r["alertas"]:
-                st.markdown('<div style="height: 8px;"></div>', unsafe_allow_html=True)
-                st.markdown(f'<div class="sec-label">{t("alerts_section")}</div>', unsafe_allow_html=True)
-                for css, msg in r["alertas"][:5]:
-                    color = RISK_HIGH if css == "red" else "#8C6235"
-                    bg    = "#F2E2E2" if css == "red" else "#F4ECDB"
-                    st.markdown(f"""
-                    <div style="background: {bg}; border-left: 4px solid {color}; padding: 8px 14px;
-                                border-radius: 0 8px 8px 0; margin: 4px 0; font-size: 13px; color: {color};">
-                      ▸ {msg}
-                    </div>
-                    """, unsafe_allow_html=True)
-
-            # ── Desglose por miembro del ensemble (XGB, LGB, ExtraTrees) ──
+            p_final = r["p_final"]
             res = r["result"]
-            if res.get("mode") == "real" and res.get("per_member"):
-                st.markdown('<div style="height: 12px;"></div>', unsafe_allow_html=True)
-                st.markdown('<div class="sec-label">🧩 Desglose del ensemble · probabilidad por base learner</div>',
+            pm = res.get("per_member") if res.get("mode") == "real" else None
+
+            # Predicción principal: ÚNICAMENTE Ensemble_top3 (Obs. 5)
+            _ne = r["n_entered"]
+            _imp_txt = t("imp_summary").format(x=_ne, n=N_STRUCT, y=N_STRUCT - _ne,
+                                               p=(N_STRUCT - _ne) / N_STRUCT * 100)
+            st.markdown(result_card_html(
+                t("model_final_name"), "a", p_final, FINAL_THR,
+                per_member=pm,
+                foot=f"<b>{_imp_txt}</b><br>{t('card_final_foot')} {FINAL_THR:.4f}",
+            ), unsafe_allow_html=True)
+            # Advertencia graduada junto al resultado (obs. 2, Mg. Pérez)
+            imputation_alert(_ne)
+            st.markdown(f'<div class="result-disclaimer">{t("result_disclaimer")}</div>',
+                        unsafe_allow_html=True)
+
+            # ── Detalle por clasificador (XGB, LGB, ExtraTrees) ──
+            if pm:
+                st.markdown(f'<div class="sec-label">{t("per_member_section")}</div>',
                             unsafe_allow_html=True)
-                pm = res["per_member"]
                 cols_pm = st.columns(len(pm))
                 for col_pm, (name, p) in zip(cols_pm, pm.items()):
                     tier_color = RISK_HIGH if p >= FINAL_THR else RISK_LOW
@@ -1546,9 +1717,37 @@ with tab1:
                     """, unsafe_allow_html=True)
                 st.markdown(f"""
                 <div style="font-size: 11px; color: {TEXT_MUTED}; margin-top: 8px; text-align: center;">
-                  Ensemble final = promedio igual de los 3 base learners cascade-calibrados (Platt + Isotonic).
+                  {t("per_member_foot")}
                 </div>
                 """, unsafe_allow_html=True)
+
+            # ── Variables imputadas (Obs. 4) ──
+            imputed = res.get("imputed", {})
+            with st.expander(f'{t("imputed_expander")} ({len(imputed)})', expanded=False):
+                if imputed:
+                    st.caption(t("imputed_caption"))
+                    _li = 1 if LANG == "en" else 0
+                    st.dataframe(pd.DataFrame([
+                        {t("imputed_col_var"):  VAR_LABELS.get(f, (f, f, ""))[_li],
+                         t("imputed_col_val"):  round(v, 2),
+                         t("imputed_col_unit"): VAR_LABELS.get(f, (f, f, ""))[2]}
+                        for f, v in imputed.items()
+                    ]), hide_index=True, width="stretch")
+                else:
+                    st.caption(t("imputed_none"))
+
+            if r["alertas"]:
+                st.markdown('<div style="height: 8px;"></div>', unsafe_allow_html=True)
+                st.markdown(f'<div class="sec-label">{t("alerts_section")}</div>', unsafe_allow_html=True)
+                for css, msg in r["alertas"][:5]:
+                    color = RISK_HIGH if css == "red" else "#8C6235"
+                    bg    = "#F2E2E2" if css == "red" else "#F4ECDB"
+                    st.markdown(f"""
+                    <div style="background: {bg}; border-left: 4px solid {color}; padding: 8px 14px;
+                                border-radius: 0 8px 8px 0; margin: 4px 0; font-size: 13px; color: {color};">
+                      ▸ {msg}
+                    </div>
+                    """, unsafe_allow_html=True)
 
             # ── Descarga JSON del resultado ──
             st.markdown('<div style="height: 14px;"></div>', unsafe_allow_html=True)
@@ -1556,17 +1755,19 @@ with tab1:
                 "timestamp":   pd.Timestamp.now().isoformat(),
                 "model":       MODELS.get("meta", {}).get("model_name", "Ensemble_top3"),
                 "version":     MODEL_META["version"],
+                "app_version": APP_VERSION,
                 "inputs":      {k: float(v) for k, v in r["vals"].items()},
+                "n_entered":   r["n_entered"],
+                "n_imputed":   32 - r["n_entered"],
+                "imputed_values": {k: round(v, 4) for k, v in res.get("imputed", {}).items()},
                 "derived_features": res.get("derived", {}),
                 "predictions": {
-                    "modelo_A_sin_nota": round(p_A, 4),
-                    "modelo_B_con_nota": round(p_B, 4) if r["nota_en"] else None,
-                    "delta_pp":          round(delta_pp, 2) if r["nota_en"] else None,
+                    "prob_death_28d":    round(p_final, 4),
+                    "risk_category":     risk_tier(p_final)[1],
                     "per_member":        {k: round(v, 4) for k, v in res.get("per_member", {}).items()},
                     "threshold_youden":  FINAL_THR,
-                    "verdict_A":         "fallece" if p_A >= FINAL_THR else "sobrevive",
+                    "position_vs_threshold": "above" if p_final >= FINAL_THR else "below",
                 },
-                "clinical_note_en":  r["nota_en"],
                 "alertas":           [msg for _, msg in r["alertas"]],
                 "model_metrics_validation": {
                     "auc":   MODEL_META["auc"],
@@ -1576,10 +1777,10 @@ with tab1:
                     "hl_p":  MODEL_META["hl_p"],
                     "brier": MODEL_META["brier"],
                 },
-                "disclaimer": "Herramienta de investigación. No usar como apoyo único para decisión clínica autónoma.",
+                "disclaimer": "Estimación probabilística con fines académicos. No es un pronóstico individual ni reemplaza el juicio clínico.",
             }
             st.download_button(
-                "⬇  Descargar resultado (JSON)",
+                t("download_btn"),
                 data=json.dumps(export, indent=2, ensure_ascii=False),
                 file_name=f"prediccion_sepsis_{pd.Timestamp.now().strftime('%Y%m%d_%H%M%S')}.json",
                 mime="application/json",
@@ -1598,12 +1799,14 @@ with tab1:
 # TAB 2 · RENDIMIENTO (gráficas al 80%)
 # ═══════════════════════════════════════════════════════════════
 with tab2:
-    k1, k2, k3, k4 = st.columns(4)
+    st.markdown(f'<div class="thesis-sub">{t("thesis_results_sub")}</div>', unsafe_allow_html=True)
+    k1, k2, k3, k4, k5 = st.columns(5)
     k1.metric(t("tab2_metric_auc"), f"{MODEL_META['auc']:.3f}",
               f"IC95 [{MODEL_META['auc_ic_lo']:.3f}, {MODEL_META['auc_ic_hi']:.3f}]")
     k2.metric(t("tab2_metric_sens"), f"{MODEL_META['sens']*100:.1f}%")
     k3.metric(t("tab2_metric_esp"),  f"{MODEL_META['esp']*100:.1f}%")
-    k4.metric(t("tab2_metric_hlp"),  f"{MODEL_META['hl_p']:.3f}",
+    k4.metric("Kappa", f"{MODEL_META['kappa']:.3f}")
+    k5.metric(t("tab2_metric_hlp"),  f"{MODEL_META['hl_p']:.3f}",
               t("tab2_calib_ok") if MODEL_META["hl_p"] > 0.05 else t("tab2_calib_sub"))
 
     roc_path = ARTIFACTS / "run_v21" / "roc_ensemble_top3_v21.png"
@@ -1629,12 +1832,55 @@ with tab2:
 # TAB 3 · COMPARATIVA
 # ═══════════════════════════════════════════════════════════════
 with tab3:
+    st.markdown(f'<div class="thesis-sub">{t("thesis_results_sub")}</div>', unsafe_allow_html=True)
     tab_path = ARTIFACTS / "run_v21" / "tabla_modelos_v21.csv"
+    zhang_path = ARTIFACTS / "run_v21" / "zhang_1A_v21.csv"
     if tab_path.exists():
-        df_tab = pd.read_csv(tab_path)
+        df_raw = pd.read_csv(tab_path)
+        if zhang_path.exists():
+            df_raw = pd.concat([df_raw, pd.read_csv(zhang_path)], ignore_index=True)
+        # El modelo final opera al umbral de Youden fijado en CALIBRACIÓN (0.1475);
+        # se fuerzan sus métricas de meta.json por si el CSV es anterior a ese cambio.
+        is_final = df_raw["modelo"].str.startswith("Ensemble_top3")
+        df_raw.loc[is_final, ["sens", "esp", "kappa", "threshold"]] = [
+            MODEL_META["sens"], MODEL_META["esp"], MODEL_META["kappa"], MODEL_META["umbral"]]
+        nombres = {"Ensemble_top3(XGB+LGB+ExtraTrees)": "(R) Ensemble_top3",
+                   "Stacking_top3": "Stacking_top3", "LGB": "LightGBM (Optuna)",
+                   "XGB": "XGBoost (Optuna)", "ExtraTrees": "ExtraTrees",
+                   "CatBoost": "CatBoost (Optuna)", "RF": "RandomForest",
+                   "XGB_SMOTE": "XGBoost + SMOTE", "HistGBM": "HistGBM",
+                   "Zhang_LogReg_5vars": "Zhang 1A (logística de referencia)"}
+        _va = (lambda es, en: en if LANG == "en" else es)
+        df_tab = pd.DataFrame({
+            _va("Modelo", "Model"):  df_raw["modelo"].map(nombres).fillna(df_raw["modelo"]),
+            "AUC test":              df_raw["auc_test"].round(4),
+            _va("IC 95%", "95% CI"): df_raw["ic95"],
+            "Sens.":                 df_raw["sens"].round(3),
+            _va("Esp.", "Spec."):    df_raw["esp"].round(3),
+            "Kappa":                 df_raw["kappa"].round(3),
+            "Brier":                 df_raw["brier"].round(3),
+            "HL p":                  df_raw["hl_p"].apply(lambda v: "<0.001" if v < 0.001 else f"{v:.3f}"),
+            "Cal.":                  df_raw["hl_p"].apply(lambda v: _va("Aceptable", "Acceptable") if v > 0.05
+                                                          else _va("No acept.", "Not accept.")),
+        }).sort_values("AUC test", ascending=False)
+        ref = pd.DataFrame({
+            df_tab.columns[0]: [_va("Zhang et al. (2024) - modelado (referencia)", "Zhang et al. (2024) - modeling (reference)"),
+                                _va("Zhang et al. (2024) - val. externa", "Zhang et al. (2024) - external val.")],
+            "AUC test": [0.904, 0.833], df_tab.columns[2]: ["-", "-"],
+            "Sens.": [0.915, 0.750], df_tab.columns[4]: [0.764, 0.811],
+            "Kappa": [None, None], "Brier": [None, None], "HL p": ["0.385", "-"],
+            "Cal.": [_va("Aceptable", "Acceptable"), "-"]})
+        df_tab = pd.concat([ref, df_tab], ignore_index=True)
         st.markdown(f"<div style='font-size:13px; color:{TEXT_SECONDARY}; margin-bottom: 10px;'>"
                     f"{t('tab3_caption')}</div>", unsafe_allow_html=True)
-        st.dataframe(df_tab, width="stretch", height=380, hide_index=True)
+        st.dataframe(df_tab, width="stretch", height=440, hide_index=True)
+        st.caption(_va(
+            f"Sens./Esp./Kappa del modelo final al umbral de Youden fijado en el conjunto de calibración "
+            f"({MODEL_META['umbral']:.4f}); en los demás modelos, al umbral de Youden de su propia curva en prueba "
+            f"(exploratorio, con sesgo optimista). AUC, IC 95% (bootstrap 1,000), Brier y HL no dependen del umbral.",
+            f"Final model Sens./Spec./Kappa at the Youden threshold fixed on the calibration set "
+            f"({MODEL_META['umbral']:.4f}); other models at the Youden threshold of their own test curve "
+            f"(exploratory, optimistic). AUC, 95% CI (bootstrap 1,000), Brier and HL do not depend on the threshold."))
     else:
         st.info(t("tab3_missing"))
 
@@ -1643,11 +1889,14 @@ with tab3:
 # TAB 4 · COHORTE · Flowchart estilo paper (HTML, no matplotlib)
 # ═══════════════════════════════════════════════════════════════
 with tab4:
+    # La cohorte se describe completa (n=12,564); el subtítulo lo indica para no
+    # atribuir estas cifras al conjunto de prueba.
+    st.markdown(f'<div class="thesis-sub">{t("thesis_cohort_sub")}</div>', unsafe_allow_html=True)
     # KPIs arriba en una fila
     k1, k2, k3, k4 = st.columns(4)
-    k1.metric(t("tab4_metric_n"),    f"{MODEL_META['n_train']:,}")
+    k1.metric(t("tab4_metric_n"),    f"{MODEL_META['n_cohort']:,}")
     k2.metric(t("tab4_metric_prev"), f"{MODEL_META['prevalencia']*100:.1f}%")
-    k3.metric(t("tab4_metric_dead"), f"{int(MODEL_META['n_train']*MODEL_META['prevalencia']):,}")
+    k3.metric(t("tab4_metric_dead"), f"{MODEL_META['n_dead']:,}")
     k4.metric("SAD+ / SAD−", "5,213 / 7,351", "Sub-cohortes")
 
     # Textos del flowchart
@@ -1789,15 +2038,18 @@ f'</div>'
                 padding: 14px 18px; margin-top: 20px; font-size:13px; line-height:1.65; max-width: 1180px; margin-left:auto; margin-right:auto;">
       <b style="color:{UPCH_PRIMARY};">{t("tab4_comparison")}</b><br>
       <span style="color:{TEXT_SECONDARY};">{t("tab4_paper_lbl")}</span> 598 {t("tab4_pacientes")}, 13.7% {t("tab4_mortality")} ·
-      <span style="color:{TEXT_SECONDARY};">{t("tab4_ours_lbl")}</span> <b>{MODEL_META["n_train"]:,}</b> {t("tab4_pacientes")}, <b>{MODEL_META["prevalencia"]*100:.1f}%</b> {t("tab4_mortality")}
+      <span style="color:{TEXT_SECONDARY};">{t("tab4_ours_lbl")}</span> <b>{MODEL_META["n_cohort"]:,}</b> {t("tab4_pacientes")}, <b>{MODEL_META["prevalencia"]*100:.1f}%</b> {t("tab4_mortality")}
     </div>
     """, unsafe_allow_html=True)
 
 
 # ═══════════════════════════════════════════════════════════════
-# TAB 5 · CÓMO FUNCIONA EL MODELO A + NOTAS
+# TAB 5 · DEMOSTRACIÓN: NOTAS CLÍNICAS (NO VALIDADA)
+# Separada del modelo final (Obs. 5): su resultado nunca se muestra en la
+# pestaña 1 ni se mezcla con la probabilidad del Ensemble_top3.
 # ═══════════════════════════════════════════════════════════════
 with tab5:
+    st.warning(t("demo_warning"))
     n_sev  = len(NOTE_KEYWORDS["severe"])
     n_mod  = len(NOTE_KEYWORDS["moderate"])
     n_pro  = len(NOTE_KEYWORDS["protective"])
@@ -1813,6 +2065,71 @@ with tab5:
 
 {t("tab5_note")}
 """)
+
+    # ── Probar la demostración ──
+    st.markdown(f'<div class="sec-label" style="margin-top: 18px;">{t("demo_try_title")}</div>',
+                unsafe_allow_html=True)
+    st.warning(t("demo_caption").format(k=N_KEYWORDS))
+    if "last" not in st.session_state:
+        st.info(t("demo_need_pred"))
+    else:
+        p_base = st.session_state["last"]["p_final"]
+        st.caption(f'{t("demo_base_lbl")}: {p_base*100:.1f}%')
+
+        demo_col_in, demo_col_out = st.columns([1, 1], gap="medium")
+        with demo_col_in:
+            st.markdown(f'<div class="sec-label">{t("note_section")}</div>', unsafe_allow_html=True)
+            nota_input = st.text_area(
+                t("note_label_active"),
+                height=130,
+                placeholder=t("note_placeholder"),
+                key=f"nota_input_{LANG}",
+            )
+            nota_en = ""
+            if LANG == "es":
+                if nota_input and nota_input.strip():
+                    with st.spinner(t("note_translating")):
+                        nota_en = translate_es_en(nota_input)
+                    if nota_en:
+                        st.markdown(f"""
+                        <div class="translate-box">
+                          <div class="translate-label">{t("translation_label")}</div>
+                          {nota_en}
+                        </div>
+                        """, unsafe_allow_html=True)
+                    else:
+                        st.warning(t("translation_failed"))
+            else:
+                nota_en = nota_input
+
+            if st.button(t("demo_btn"), key="demo_btn"):
+                if nota_en and nota_en.strip():
+                    p_demo, _ = predict_with_note(st.session_state["last"]["vals"], nota_en)
+                    st.session_state["demo_last"] = {"nota_en": nota_en, "p_demo": p_demo}
+                else:
+                    st.session_state.pop("demo_last", None)
+                    st.info(t("demo_no_note"))
+
+        with demo_col_out:
+            if "demo_last" in st.session_state:
+                d = st.session_state["demo_last"]
+                p_demo = d["p_demo"]
+                _, detected = detect_keywords(d["nota_en"])
+                st.markdown(demo_card_html(p_demo, detected), unsafe_allow_html=True)
+                delta_pp = (p_demo - p_base) * 100
+                sign = "+" if delta_pp > 0 else ""
+                cls_d = "delta-up" if delta_pp > 0.5 else "delta-down" if delta_pp < -0.5 else "delta-zero"
+                arrow = "▲" if delta_pp > 0.5 else "▼" if delta_pp < -0.5 else "≈"
+                interp = (t("delta_higher") if delta_pp > 1
+                          else t("delta_lower") if delta_pp < -1
+                          else t("delta_neutral"))
+                st.markdown(f"""
+                <div class="delta-card">
+                  <div class="delta-label">{t("delta_label")}</div>
+                  <div class="delta-value {cls_d}">{arrow} {sign}{delta_pp:.1f} pp</div>
+                  <div style="font-size: 11px; color: {TEXT_MUTED}; margin-top: 4px;">{interp}</div>
+                </div>
+                """, unsafe_allow_html=True)
 
 
 # ═══════════════════════════════════════════════════════════════

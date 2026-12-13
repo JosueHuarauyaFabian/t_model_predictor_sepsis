@@ -1,7 +1,7 @@
 {
   "model_name": "Ensemble_top3 (XGB+LGB+ExtraTrees)",
   "version": "v21",
-  "build_date": "2026-05-20T12:05:41.368955",
+  "build_date": "2026-10-29T16:08:47.457377",
   "cohort": "MIMIC-IV v3.1 (cohort_v2.parquet, labs re-extraídos 72h)",
   "n_train": 8794,
   "n_cal": 1885,
@@ -94,16 +94,28 @@
     "fe_coag"
   ],
   "n_features": 40,
-  "threshold_youden": 0.135,
+  "threshold_youden": 0.1475,
+  "threshold_source": "Youden maximizado sobre el conjunto de CALIBRACION (n=1885). No se deriva del test, de modo que sensibilidad y especificidad reportadas en test son out-of-sample.",
   "auc_test": 0.9001,
   "auc_test_ic95": [
     0.883,
     0.918
   ],
   "brier_test": 0.0758,
+  "hl_chi2": 6.25,
   "hl_p": 0.619,
-  "sensitivity": 0.859,
-  "specificity": 0.78,
+  "sensitivity": 0.836,
+  "specificity": 0.797,
+  "kappa": 0.44,
+  "accuracy": 0.803,
+  "ppv": 0.407,
+  "npv": 0.967,
+  "confusion_test": {
+    "tn": 1288,
+    "fp": 328,
+    "fn": 44,
+    "tp": 225
+  },
   "seed": 42,
   "pipeline_steps": [
     "1. MICE (IterativeImputer)",
@@ -111,6 +123,6 @@
     "3. Feature engineering clínico (8 derivadas fe_*)",
     "4. Predicción individual XGB+LGB+ExtraTrees cada uno cascade-calibrado",
     "5. Ensemble por promedio igual (EnsembleTop3)",
-    "6. Clasificación con umbral Youden = 0.135"
+    "6. Clasificación con umbral Youden = 0.1475 (derivado del conjunto de calibración)"
   ]
 }

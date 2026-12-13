@@ -9,7 +9,7 @@ Pipeline 6 pasos (sección 4.3.1 de la tesis):
   3. Feature engineering clínico (8 derivadas, función add_clinical_features)
   4. Predicción individual XGB+LGB+ExtraTrees (cada uno cascade-calibrado)
   5. Promedio igual (ensemble) — clase EnsembleTop3
-  6. Clasificación con umbral Youden 0.135
+  6. Clasificación con umbral Youden 0.1475 (derivado del conjunto de calibración)
 """
 import numpy as np
 import pandas as pd
@@ -58,7 +58,7 @@ class EnsembleTop3:
         """Probabilidades de cada base learner por separado (para análisis)."""
         return {name: m.predict_proba(X)[:, 1] for name, m in self.members.items()}
 
-    def predict(self, X, threshold=0.135):
+    def predict(self, X, threshold=0.1475):
         return (self.predict_proba(X)[:, 1] >= threshold).astype(int)
 
 

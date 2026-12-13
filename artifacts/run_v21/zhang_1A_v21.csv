@@ -1,0 +1,2 @@
+modelo,auc_aparente,auc_test,auc_cv,auc_cv_std,gap,ic95,sens,esp,kappa,brier,hl_p,threshold,umbral_origen
+Zhang_LogReg_5vars,0.67,0.6837,0.67,0.0096,-0.0137,"[0.649, 0.720]",0.6431,0.659,0.1772,0.1165,0.0628,0.1301,test (exploratorio)
